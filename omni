@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2026 OmniHarness (https://omniharness.tools)
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""omni: a CLI do OmniHarness.
+
+Um arquivo, só biblioteca padrão, Python 3.9 ou mais novo. Liga um repositório a
+um harness e mantém os arquivos de cada agente em dia:
+
+    omni init --key omni_sk_...   liga o repositório e grava os arquivos
+    omni pull                     traz o harness do serviço para os arquivos
+    omni push                     envia a pasta harness/ para o serviço
+    omni status                   mostra a ligação e se os arquivos estão em dia
+    omni hook <agente>            chamado pelos hooks do agente (guardrails e contexto)
+    omni mcp                      servidor MCP local que repassa ao serviço
+
+O que é específico de cada agente fica no serviço: esta CLI só grava os arquivos
+que ele manda e repassa os hooks. Por isso ela quase nunca precisa de atualização.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.0"
+DEFAULT_URL = "https://app.omniharness.tools"
+PROJECT_FILE = ".omniharness.json"
+STATE_DIR = ".omniharness"
+BLOCK_START, BLOCK_END = "<!-- omniharness:start -->", "<!-- omniharness:end -->"
+TOML_START, TOML_END = "# >>> omniharness", "# <<< omniharness"
+RULES_TTL = 300
+HOOK_TIMEOUT = 4
+MAX_PUSH_FILE = 200_000
+
+
+class Fail(Exception):
+    """Erro com mensagem pronta para a pessoa."""
+
+
+class Offline(Exception):
+    """O serviço não respondeu."""
+
+
+def say(text=""):
+    print(text, file=sys.stdout)
+
+
+def warn(text):
+    print(text, file=sys.stderr)
+
+
+# --- Ligação do repositório e chave -------------------------------------------------------
+
+
+def find_project(start=None):
+    folder = Path(start or os.getcwd()).resolve()
+    for candidate in [folder, *folder.parents]:
+        file = candidate / PROJECT_FILE
+        if file.is_file():
+            try:
+                return candidate, json.loads(file.read_text(encoding="utf-8"))
+            except ValueError:
+                raise Fail(f"{file} não é um JSON válido.")
+    return None, None
+
+
+def credentials_file():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "omniharness" / "credentials.json"
+
+
+def read_credentials():
+    try:
+        return json.loads(credentials_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_key(url, slug, key):
+    file = credentials_file()
+    file.parent.mkdir(parents=True, exist_ok=True)
+    data = read_credentials()
+    data[f"{url}|{slug}"] = key
+    # Criado já com permissão restrita: a chave nunca fica legível por outros usuários.
+    handle = os.open(str(file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        json.dump(data, out, indent=2)
+    os.chmod(str(file), 0o600)
+
+
+def load_key(config):
+    return os.environ.get("OMNIHARNESS_API_KEY") or read_credentials().get(
+        f"{config['url']}|{config['harness']}"
+    )
+
+
+def linked():
+    root, config = find_project()
+    if not root:
+        raise Fail("Este repositório ainda não está ligado a um harness. Rode: omni init --key <chave>")
+    key = load_key(config)
+    if not key:
+        raise Fail("Não achei a chave deste harness nesta máquina. Rode: omni init --key <chave>")
+    return root, config, key
+
+
+# --- HTTP -----------------------------------------------------------------------------------
+
+
+def call(method, url, key, body=None, timeout=20, headers=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_header("Authorization", f"Bearer {key}")
+    request.add_header("Accept", "application/json")
+    request.add_header("User-Agent", f"omni/{VERSION}")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    for name, value in {"X-Omni-Agent": "cli", **(headers or {})}.items():
+        request.add_header(name, value)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+    except (urllib.error.URLError, OSError, TimeoutError) as error:
+        raise Offline(str(getattr(error, "reason", error)))
+
+
+def api(config, key, method, path, body=None, timeout=20, headers=None):
+    status, raw = call(method, config["url"].rstrip("/") + "/api/v1" + path, key, body, timeout, headers)
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        raise Fail(
+            f"O serviço respondeu {status} com algo que não é JSON. O endereço {config['url']} está certo?"
+        )
+    if status >= 400:
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if isinstance(detail, list):
+            detail = "; ".join(str(item.get("msg")) for item in detail)
+        raise Fail(str(detail or f"O serviço respondeu {status}."))
+    return data
+
+
+# --- Arquivos -------------------------------------------------------------------------------
+
+
+def state_dir(root):
+    folder = root / STATE_DIR
+    folder.mkdir(exist_ok=True)
+    ignore = folder / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n", encoding="utf-8")
+    return folder
+
+
+def read_state(root, name):
+    try:
+        return json.loads((root / STATE_DIR / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(root, name, data):
+    (state_dir(root) / name).write_text(json.dumps(data, indent=1), encoding="utf-8")
+
+
+def safe_path(root, relative):
+    target = (root / relative).resolve()
+    if os.path.isabs(relative) or root.resolve() not in [target, *target.parents]:
+        raise Fail(f"Caminho fora do repositório recusado: {relative}")
+    return target
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def put(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def merge(base, extra, drop):
+    if isinstance(base, dict) and isinstance(extra, dict):
+        result = dict(base)
+        for key, value in extra.items():
+            result[key] = merge(base[key], value, drop) if key in base else value
+        return result
+    if isinstance(base, list) and isinstance(extra, list):
+        # Tira as entradas antigas do OmniHarness antes de pôr as novas: mudar o comando
+        # do hook no serviço não deixa duplicata no arquivo da pessoa.
+        kept = [item for item in base if not (drop and drop in json.dumps(item))]
+        return kept + [item for item in extra if item not in kept]
+    return extra
+
+
+def block(existing, content, start, end):
+    wrapped = f"{start}\n{content.strip()}\n{end}\n"
+    if existing is None:
+        return wrapped
+    if start in existing and end in existing:
+        head, rest = existing.split(start, 1)
+        return head + wrapped + rest.split(end, 1)[1].lstrip("\n")
+    return existing.rstrip("\n") + "\n\n" + wrapped
+
+
+def apply_file(root, operation, owned, force):
+    """Aplica uma operação e devolve o que aconteceu: criado, atualizado, igual ou o motivo de pular."""
+    relative, mode, content = operation["path"], operation["mode"], operation["content"]
+    path = safe_path(root, relative)
+    existing = read_text(path)
+    if mode == "write":
+        if existing == content:
+            return "igual"
+        if existing is not None and relative not in owned and not force:
+            return "pulado: já existia antes do omni (envie com `omni push` ou substitua com `omni pull --force`)"
+        new = content
+    elif mode == "block":
+        if existing is not None and BLOCK_START not in existing and content.strip() in existing:
+            return "igual"
+        new = block(existing, content, BLOCK_START, BLOCK_END)
+    elif mode == "toml":
+        if existing is not None and TOML_START not in existing and content.splitlines()[0] in existing:
+            return "igual"
+        new = block(existing, content, TOML_START, TOML_END)
+    elif mode == "json":
+        try:
+            current = json.loads(existing) if existing and existing.strip() else {}
+        except ValueError:
+            return "pulado: o arquivo tem comentários ou não é JSON puro; acrescente à mão: " + json.dumps(
+                content
+            )
+        new = json.dumps(merge(current, content, operation.get("drop")), indent=2, ensure_ascii=False) + "\n"
+    else:
+        return f"pulado: operação desconhecida ({mode}); atualize a CLI com o instalador"
+    if new == existing:
+        return "igual"
+    put(path, new)
+    return "criado" if existing is None else "atualizado"
+
+
+def remove_stale(root, old, new):
+    removed = []
+    for relative in sorted(set(old) - set(new)):
+        path = safe_path(root, relative)
+        if path.is_file():
+            path.unlink()
+            removed.append(relative)
+            parent = path.parent
+            while parent != root and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+    return removed
+
+
+def pull(root, config, key, force=False, quiet=False):
+    agents = ",".join(config.get("agents", []))
+    data = api(config, key, "GET", "/materialize?agents=" + urllib.parse.quote(agents))
+    manifest = read_state(root, "manifest.json") or {}
+    owned = set(manifest.get("files", []))
+    written, skipped, changes = [], [], 0
+    for operation in data["files"]:
+        outcome = apply_file(root, operation, owned, force)
+        if outcome.startswith("pulado"):
+            skipped.append((operation["path"], outcome))
+            continue
+        if operation["mode"] == "write":
+            written.append(operation["path"])
+        if outcome != "igual":
+            changes += 1
+            if not quiet:
+                say(f"  {outcome:<10} {operation['path']}")
+    for relative in remove_stale(root, owned, written):
+        changes += 1
+        if not quiet:
+            say(f"  removido   {relative}")
+    revision = data["harness"]["revision"]
+    # Só marca "em dia" quando nada ficou de fora: o hook usa esta revisão para decidir
+    # se o agente já leu o harness nos arquivos.
+    write_state(root, "manifest.json", {"revision": None if skipped else revision, "files": written})
+    write_state(root, "rules.json", {"revision": revision, "rules": data["rules"], "fetched_at": time.time()})
+    for path, outcome in skipped:
+        warn(f"  {path}: {outcome}")
+    if not quiet:
+        state = "nada mudou" if not changes else f"{changes} arquivo(s) alterado(s)"
+        say(f"{data['harness']['name']} na revisão {revision}: {state}.")
+    return data
+
+
+# --- Comandos -------------------------------------------------------------------------------
+
+
+def detect(root, catalog):
+    found = []
+    for agent in catalog:
+        for signal in agent.get("detect", []):
+            hit = shutil.which(signal[4:]) if signal.startswith("bin:") else (root / signal).exists()
+            if hit:
+                found.append(agent["id"])
+                break
+    return found
+
+
+def cmd_init(args):
+    url = (args.url or os.environ.get("OMNIHARNESS_URL") or DEFAULT_URL).rstrip("/")
+    if not url.startswith("http"):
+        raise Fail("Informe o endereço do serviço com --url https://...")
+    key = args.key or os.environ.get("OMNIHARNESS_API_KEY")
+    if not key:
+        raise Fail("Informe a chave do harness com --key. Ela é criada no painel, em Conectar.")
+    root = Path(os.getcwd())
+    config = {"url": url}
+    try:
+        me = api(config, key, "GET", "/whoami")
+    except Offline as error:
+        raise Fail(f"Não consegui falar com {url}: {error}")
+    known = {agent["id"] for agent in me["agents"]}
+    chosen = args.agent or detect(root, me["agents"])
+    unknown = [agent for agent in chosen if agent not in known]
+    if unknown:
+        raise Fail(f"Agente desconhecido: {', '.join(unknown)}. Opções: {', '.join(sorted(known))}")
+    config.update({"harness": me["harness"]["slug"], "agents": chosen})
+    put(root / PROJECT_FILE, json.dumps(config, indent=2) + "\n")
+    save_key(url, config["harness"], key)
+    labels = {agent["id"]: agent for agent in me["agents"]}
+    say(f"Ligado a {me['harness']['name']} em {url}.")
+    say("Agentes: " + (", ".join(labels[a]["label"] for a in chosen) or "nenhum detectado (use --agent)"))
+    pull(root, config, key, force=args.force)
+    for agent in chosen:
+        for note in labels[agent].get("notes", []):
+            say(f"  {labels[agent]['label']}: {note}")
+    manual = [labels[a]["label"] for a in chosen if not labels[a].get("mcp")]
+    if manual:
+        say(
+            "Registre o servidor MCP à mão em: "
+            + ", ".join(manual)
+            + " (o passo está no painel, em Conectar)."
+        )
+    if not shutil.which("omni"):
+        warn("Atenção: `omni` não está no PATH. Os hooks e o servidor MCP dos agentes chamam `omni`.")
+    say("Pronto. Abra o agente neste repositório: ele já começa com o harness.")
+    return 0
+
+
+def cmd_pull(args):
+    root, config, key = linked()
+    pull(root, config, key, force=args.force)
+    return 0
+
+
+def cmd_push(args):
+    root, config, key = linked()
+    folder = root / "harness"
+    if not folder.is_dir():
+        raise Fail("Não há pasta harness/ neste repositório.")
+    files = []
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file() or path.stat().st_size > MAX_PUSH_FILE:
+            continue
+        try:
+            files.append(
+                {"path": path.relative_to(root).as_posix(), "content": path.read_text(encoding="utf-8")}
+            )
+        except UnicodeDecodeError:
+            continue
+    result = api(config, key, "POST", "/import/tree", {"files": files})
+    say(
+        f"Enviado: {result['created']} peça(s) nova(s), {result['updated']} alterada(s), "
+        f"{result['unchanged']} igual(is), {result['memories']} memória(s) nova(s). Revisão {result['revision']}."
+    )
+    # Depois de enviar, os arquivos passam a ser os do serviço: o pull seguinte não os trata como alheios.
+    pull(root, config, key, force=True, quiet=True)
+    return 0
+
+
+def cmd_status(args):
+    root, config, key = linked()
+    me = api(config, key, "GET", "/whoami")
+    manifest = read_state(root, "manifest.json") or {}
+    local, remote = manifest.get("revision"), me["harness"]["revision"]
+    say(f"Harness:   {me['harness']['name']} ({config['harness']}) em {config['url']}")
+    say(f"Chave:     {me['key']['name']} ({'administração' if me['key']['role'] == 'admin' else 'agente'})")
+    say(f"Agentes:   {', '.join(config.get('agents', [])) or 'nenhum'}")
+    say(f"Revisão:   serviço {remote}, arquivos {local if local is not None else 'incompletos'}")
+    say("Arquivos em dia." if local == remote else "Arquivos desatualizados. Rode: omni pull")
+    return 0 if local == remote else 1
+
+
+# --- Hooks ----------------------------------------------------------------------------------
+
+COMMAND_KEYS = ("command", "cmd", "script")
+PATH_KEYS = ("file_path", "path", "filename", "notebook_path", "target_file", "paths", "files")
+PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+def read_payload(payload):
+    call_ = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool = payload.get("tool_name") or payload.get("toolName") or call_.get("name") or ""
+    args = payload.get("tool_input") or payload.get("toolArgs") or call_.get("args") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {"command": args}
+    if not isinstance(args, dict):
+        args = {}
+    if not tool and isinstance(payload.get("command"), str):
+        tool, args = "Shell", {"command": payload["command"]}
+    return str(tool), args
+
+
+def candidates(target, tool, args):
+    if target == "tool":
+        return [tool]
+    if target == "any":
+        return [tool + " " + json.dumps(args, ensure_ascii=False, default=str)]
+    texts = []
+    if target == "path":
+        patch = args.get("command") or args.get("patch") or args.get("input")
+        if isinstance(patch, str) and "*** " in patch:
+            texts.extend(PATCH_FILE.findall(patch))
+    for name in COMMAND_KEYS if target == "command" else PATH_KEYS:
+        value = args.get(name)
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+            texts.extend(value if target == "path" else [" ".join(value)])
+    return texts
+
+
+def local_hits(rules, tool, args):
+    """Regras que casam com a chamada, avaliadas aqui mesmo. É só um filtro: quem decide é o
+    serviço. Regra que não dá para avaliar localmente conta como acerto, para ele decidir."""
+    import fnmatch
+
+    hits = []
+    for rule in rules:
+        for text in candidates(rule.get("target", "command"), tool, args):
+            text = text[:16000]
+            try:
+                if rule.get("match") == "contains":
+                    hit = rule["pattern"].lower() in text.lower()
+                elif rule.get("match") == "glob":
+                    hit = fnmatch.fnmatch(text, rule["pattern"])
+                else:
+                    hit = re.search(rule["pattern"], text) is not None
+            except re.error:
+                hit = True
+            if hit:
+                hits.append(rule)
+                break
+    return hits
+
+
+def cmd_hook(args):
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    roots = payload.get("workspace_roots")
+    start = payload.get("cwd") or (roots[0] if isinstance(roots, list) and roots else None)
+    root, config = find_project(start if start and os.path.isdir(str(start)) else None)
+    if not root:
+        return 0
+    key = load_key(config)
+    if not key:
+        warn(
+            "OmniHarness: sem chave nesta máquina; o harness não foi carregado. Rode: omni init --key <chave>"
+        )
+        return 0
+    tool, tool_args = read_payload(payload)
+    cache = read_state(root, "rules.json")
+    fresh = bool(cache) and time.time() - cache.get("fetched_at", 0) < RULES_TTL
+    if tool and fresh and not local_hits(cache["rules"], tool, tool_args):
+        return 0
+    manifest = read_state(root, "manifest.json") or {}
+    query = f"?revision={manifest['revision']}" if isinstance(manifest.get("revision"), int) else ""
+    try:
+        data = api(
+            config,
+            key,
+            "POST",
+            f"/hooks/{urllib.parse.quote(args.agent)}{query}",
+            payload,
+            timeout=HOOK_TIMEOUT,
+            headers={"X-Omni-Agent": args.agent},
+        )
+    except (Offline, Fail) as error:
+        # Sem o serviço, vale a última cópia das regras: o que negava continua negando.
+        hard = (
+            [
+                rule
+                for rule in local_hits((cache or {}).get("rules", []), tool, tool_args)
+                if rule.get("action") in ("deny", "ask")
+            ]
+            if tool
+            else []
+        )
+        if hard:
+            warn(f"OmniHarness (sem contato com o serviço, regra em cache): bloqueado por {hard[0]['name']}.")
+            return 2
+        warn(f"OmniHarness: serviço fora do ar ({error}); esta chamada não foi conferida.")
+        return 0
+    write_state(
+        root,
+        "rules.json",
+        {"revision": data.get("revision"), "rules": data.get("rules", []), "fetched_at": time.time()},
+    )
+    if data.get("stdout"):
+        say(data["stdout"])
+    if data.get("stderr"):
+        warn(data["stderr"])
+    return int(data.get("exit", 0))
+
+
+# --- Servidor MCP local ---------------------------------------------------------------------
+
+
+def cmd_mcp(args):
+    """Ponte stdio para o servidor MCP do serviço. A configuração do agente fica igual em
+    qualquer máquina (`omni mcp`) e a chave nunca entra em arquivo do repositório."""
+    root, config = find_project()
+    key = load_key(config) if config else None
+    state = {"agent": args.agent or "", "version": ""}
+    lock = threading.Lock()
+
+    def reply(message):
+        with lock:
+            sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def problem(request_id, text):
+        reply({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": text}})
+
+    def forward(message):
+        request_id = message.get("id") if isinstance(message, dict) else None
+        method = message.get("method", "") if isinstance(message, dict) else ""
+        params = (
+            message.get("params")
+            if isinstance(message, dict) and isinstance(message.get("params"), dict)
+            else {}
+        )
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        info = params.get("clientInfo") or meta.get("io.modelcontextprotocol/clientInfo") or {}
+        if isinstance(info, dict) and info.get("name") and not args.agent:
+            state["agent"] = str(info["name"])
+        version = meta.get("io.modelcontextprotocol/protocolVersion") or state["version"]
+        headers = {"Accept": "application/json, text/event-stream"}
+        if state["agent"]:
+            headers["X-Omni-Agent"] = state["agent"]
+        if version:
+            headers["MCP-Protocol-Version"] = str(version)
+        if method:
+            headers["Mcp-Method"] = method
+        if isinstance(params.get("name"), str):
+            headers["Mcp-Name"] = params["name"]
+        if not config or not key:
+            if request_id is not None:
+                problem(
+                    request_id,
+                    "This folder is not linked to a harness. Run `omni init --key <key>` in the repository.",
+                )
+            return
+        try:
+            status, raw = call(
+                "POST", config["url"].rstrip("/") + "/mcp", key, message, timeout=120, headers=headers
+            )
+        except Offline as error:
+            if request_id is not None:
+                problem(request_id, f"OmniHarness is unreachable at {config['url']}: {error}")
+            return
+        if request_id is None or not raw:
+            return
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return problem(request_id, f"OmniHarness answered {status} with an unreadable body.")
+        if status >= 400 and "jsonrpc" not in data:
+            return problem(request_id, str(data.get("detail") or f"OmniHarness answered {status}."))
+        if method == "initialize" and isinstance(data.get("result"), dict):
+            state["version"] = data["result"].get("protocolVersion", "")
+        reply(data)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and message.get("method") == "initialize":
+            forward(message)  # em ordem: as chamadas seguintes dependem da versão negociada
+        else:
+            threading.Thread(target=forward, args=(message,), daemon=False).start()
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="omni", description="CLI do OmniHarness: um harness para todos os seus agentes."
+    )
+    parser.add_argument("--version", action="version", version=f"omni {VERSION}")
+    commands = parser.add_subparsers(dest="command")
+
+    init = commands.add_parser(
+        "init", help="liga este repositório a um harness e grava os arquivos dos agentes"
+    )
+    init.add_argument("--key", help="chave do harness, criada no painel em Conectar")
+    init.add_argument("--url", help="endereço do serviço")
+    init.add_argument(
+        "--agent", action="append", help="agente a configurar (repita para vários); sem isso, detecta"
+    )
+    init.add_argument("--force", action="store_true", help="substitui arquivos que já existiam")
+    init.set_defaults(run=cmd_init)
+
+    pull_ = commands.add_parser("pull", help="traz o harness do serviço para os arquivos do repositório")
+    pull_.add_argument("--force", action="store_true", help="substitui arquivos que já existiam")
+    pull_.set_defaults(run=cmd_pull)
+
+    commands.add_parser(
+        "push", help="envia a pasta harness/ para o serviço (chave de administração)"
+    ).set_defaults(run=cmd_push)
+    commands.add_parser("status", help="mostra a ligação e se os arquivos estão em dia").set_defaults(
+        run=cmd_status
+    )
+
+    hook = commands.add_parser("hook", help="chamado pelos hooks do agente")
+    hook.add_argument("agent")
+    hook.set_defaults(run=cmd_hook)
+
+    mcp = commands.add_parser("mcp", help="servidor MCP local que repassa ao serviço")
+    mcp.add_argument("--agent", help="nome do agente na atividade (o padrão é o que o cliente declara)")
+    mcp.set_defaults(run=cmd_mcp)
+
+    args = parser.parse_args(argv)
+    if not getattr(args, "run", None):
+        parser.print_help()
+        return 0
+    try:
+        return args.run(args)
+    except Fail as error:
+        if args.command == "hook":
+            warn(f"OmniHarness: {error}")
+            return 0
+        warn(f"omni: {error}")
+        return 1
+    except Offline as error:
+        warn(f"omni: o serviço não respondeu ({error}).")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
