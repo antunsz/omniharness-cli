@@ -49,7 +49,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_URL = "https://app.omniharness.tools"
 PROJECT_FILE = ".omniharness.json"
 STATE_DIR = ".omniharness"
@@ -57,7 +57,8 @@ BLOCK_START, BLOCK_END = "<!-- omniharness:start -->", "<!-- omniharness:end -->
 TOML_START, TOML_END = "# >>> omniharness", "# <<< omniharness"
 RULES_TTL = 300
 HOOK_TIMEOUT = 4
-MAX_PUSH_FILE = 200_000
+# O serviço confere um grafo inteiro num envio só.
+PUSH_TIMEOUT = 180
 
 
 class Fail(Exception):
@@ -155,6 +156,9 @@ def call(method, url, key, body=None, timeout=20, headers=None):
 
 def api(config, key, method, path, body=None, timeout=20, headers=None):
     status, raw = call(method, config["url"].rstrip("/") + "/api/v1" + path, key, body, timeout, headers)
+    if status == 413:
+        # Quem responde é o proxy na frente do serviço, em HTML.
+        raise Fail("Nada foi enviado: a pasta passa do tamanho que o serviço aceita de uma vez, 8 MB.")
     try:
         data = json.loads(raw.decode("utf-8")) if raw else {}
     except ValueError:
@@ -384,21 +388,24 @@ def cmd_push(args):
     folder = root / "harness"
     if not folder.is_dir():
         raise Fail("Não há pasta harness/ neste repositório.")
-    files = []
+    files, binary = [], []
     for path in sorted(folder.rglob("*")):
-        if not path.is_file() or path.stat().st_size > MAX_PUSH_FILE:
+        if not path.is_file() or path.name == ".DS_Store":
             continue
+        relative = path.relative_to(root).as_posix()
         try:
-            files.append(
-                {"path": path.relative_to(root).as_posix(), "content": path.read_text(encoding="utf-8")}
-            )
+            files.append({"path": relative, "content": path.read_text(encoding="utf-8")})
         except UnicodeDecodeError:
-            continue
-    result = api(config, key, "POST", "/import/tree", {"files": files})
+            binary.append(relative)
+    result = api(config, key, "POST", "/import/tree", {"files": files}, timeout=PUSH_TIMEOUT)
+    for relative in binary:
+        warn(f"  Fora do envio, por não ser texto: {relative}")
     say(
         f"Enviado: {result['created']} peça(s) nova(s), {result['updated']} alterada(s), "
         f"{result['unchanged']} igual(is), {result['memories']} memória(s) nova(s). Revisão {result['revision']}."
     )
+    for reason in result.get("refused", []):
+        warn(f"  Fora do grafo da memória: {reason}")
     # Depois de enviar, os arquivos passam a ser os do serviço: o pull seguinte não os trata como alheios.
     pull(root, config, key, force=True, quiet=True)
     return 0

@@ -4,6 +4,11 @@ One Python file, standard library only, Python 3.9 or newer. It links a reposito
 hosted at [OmniHarness](https://omniharness.tools) and keeps the files of each coding agent up to
 date: instructions, guardrails, skills, subagents, hooks and the MCP server entry.
 
+**You do not need it to use OmniHarness.** Agents connect over MCP: add the address of your harness
+and sign in with your account. The CLI adds three things on top of that: commands blocked inside the
+agent before they run, the harness written to files that stay up to date, and rules that keep
+working when the service is unreachable.
+
 This repository mirrors the file the service serves at `https://app.omniharness.tools/cli/omni`, so
 you can read what runs in your hooks before installing it. The CLI is MIT licensed. The hosted
 service is not open source.
@@ -38,6 +43,9 @@ from this file: the CLI only writes the files the service plans and forwards the
 - **Your files are yours.** A file that already existed is only replaced with `--force`. In shared
   files (`AGENTS.md`, `CLAUDE.md` and similar) it only edits the block between the `omniharness`
   markers.
+- **It says what it could not link.** `omni push` sends the memory graph too, and lists each item the
+  ontology did not accept, with the reason. A push is all or nothing: a file above the size limit stops
+  it and is named, and files that are not text are listed as left out.
 - **The key never goes into the repository.** It is stored in
   `~/.config/omniharness/credentials.json` (it honors `XDG_CONFIG_HOME`) or read from
   `OMNIHARNESS_API_KEY`. Agent files point to `omni mcp` instead of carrying the key.
